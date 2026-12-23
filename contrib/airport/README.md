@@ -235,7 +235,13 @@ nothing in the base station's stored configuration.
    place. The bridge's address table is not used for this: with both in the bridge it keeps
    the gateway on the wireless side, and a cable that had come alive was noticed late. On the
    wire, a gateway that misses three looks brings the wireless uplink back. An uplink that is not associated for 60 s is torn
-   down and tried again; the daemon is started once the bridge has an address (with
+   down and tried again. So is one that is associated while the gateway, which had answered
+   before, misses three looks (49 s when measured): both sides can keep the association while data no longer passes
+   (seen: broadcasts still arrived, nothing sent got out; a new join cured it). Each new start that does not help doubles
+   the wait, up to 24 looks. While there is no way to the network the WLANs of both bands are
+   off the air (`/mnt/Memory/isolated` exists), so that clients use an access point that works;
+   that includes the time the gateway itself takes to restart. A cable on a LAN port still
+   reaches the unit. The daemon is started once the bridge has an address (with
    `-apply`, state directory in RAM, SSH on port 2222) and started again if it dies; the
    adoption state is copied to flash when it changes; the daemon's log is emptied when it
    passes 400 KB. Whenever the uplink is created again or has changed channel, the 5 GHz
