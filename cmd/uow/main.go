@@ -968,11 +968,25 @@ func syncAirPortACL(ap *openwrt.Client, force bool) {
 	}
 }
 
+// airportIsolatedFlag is there while the unit has no way to the network. Its
+// boot script (contrib/airport/up.sh) writes it, takes the WLANs off the air
+// and removes it when the gateway answers again.
+var airportIsolatedFlag = "/mnt/Memory/isolated"
+
+func airportIsolated() bool {
+	_, err := os.Stat(airportIsolatedFlag)
+	return err == nil
+}
+
 // airportKeep applies again when the unit no longer runs what the last apply
 // asked for: its boot script takes the 5 GHz VAPs down around a change of the
 // mesh uplink (they share the radio), the uplink can move to another channel,
 // and a hostapd can die. Looked at once a minute.
 func airportKeep(ap *openwrt.Client) {
+	if airportIsolated() {
+		airportChecked = time.Time{} // looked at as soon as the network is back
+		return
+	}
 	if !airportApply || airportCfgPath == "" || time.Since(airportChecked) < time.Minute {
 		return
 	}
@@ -1104,6 +1118,10 @@ func syncAirPort(ap *openwrt.Client, cfgPath string, apply bool) {
 	airportLimits, airportIso, airportGuest = limits, iso, guest
 	airportWanted, airportSchedKey = plan.Wanted, plan.SchedKey
 	airportVAPs, airportUplink5, airportUpIf, airportChecked = vaps, uplink5, plan.UpIf, time.Now()
+	if airportIsolated() {
+		log.Printf("airport: no way to the network: WLANs left off until there is one")
+		return
+	}
 	lines, err := ap.ApplyAirPort(vaps)
 	for _, l := range lines {
 		log.Printf("  airport: %s", l)

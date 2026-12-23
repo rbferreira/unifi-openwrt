@@ -4,6 +4,8 @@ package main
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -103,5 +105,26 @@ wireless.2.devname=ath1
 	notes = airportSteerSetup(translate.ParseCfg(off), off)
 	if airportSteerSSIDs != nil || notes != nil {
 		t.Errorf("off: %v %q", airportSteerSSIDs, notes)
+	}
+}
+
+// While the boot script says the unit has no way to the network, the daemon does
+// not even look at the VAPs (a nil client would panic), and looks right after.
+func TestAirportKeepIsolated(t *testing.T) {
+	flag, cfg, apply, checked := airportIsolatedFlag, airportCfgPath, airportApply, airportChecked
+	defer func() {
+		airportIsolatedFlag, airportCfgPath, airportApply, airportChecked = flag, cfg, apply, checked
+	}()
+	airportIsolatedFlag = filepath.Join(t.TempDir(), "isolated")
+	if airportIsolated() {
+		t.Fatal("isolated without the file")
+	}
+	if err := os.WriteFile(airportIsolatedFlag, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	airportCfgPath, airportApply, airportChecked = "x", true, time.Now().Add(-time.Hour)
+	airportKeep(nil)
+	if !airportChecked.IsZero() {
+		t.Error("the VAPs are not looked at as soon as the network is back")
 	}
 }

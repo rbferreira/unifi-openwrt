@@ -7,6 +7,8 @@
 #    uplink goes (no loop). A cable that leads nowhere changes nothing;
 #  - no WAN link for 20 s, or the gateway silent on the wire for three looks: back to the wireless uplink;
 #  - supplicant dead or not associated for 60 s: start over;
+#  - associated, but the gateway stopped answering for three looks: start over;
+#  - no way to the network: the WLANs go off the air until there is one;
 #  - the parent changed channel: the 5 GHz WLANs start again on it;
 #  - the daemon died: start it again.
 # Log: /mnt/Memory/mesh.log. Nothing here changes the base station's stored configuration.
@@ -63,8 +65,8 @@ wire() {
 # The 5 GHz ones share the radio with the uplink: they are taken down here before the uplink
 # is created again or after it changed channel, and the daemon brings them back.
 upch() { ifconfig $IF 2>/dev/null | while read a b c d e; do case "$a" in ssid) echo $d;; esac; done; }
-vaps5_stop() {
-	for f in $M/uowap/wlan2[0-7].pid; do
+vaps_stop() {   # 1: the 2.4 GHz ones, 2: the 5 GHz ones
+	for f in $M/uowap/wlan$1[0-7].pid; do
 		[ -f "$f" ] || continue
 		v=${f##*/}; v=${v%.pid}
 		p=$(cat $f); [ -n "$p" ] && kill $p 2>/dev/null
@@ -72,8 +74,17 @@ vaps5_stop() {
 		ifconfig $v destroy 2>/dev/null
 		rm -f $f $M/uowap/$v.conf
 	done
-	upc=
 }
+vaps5_stop() { vaps_stop 2; upc=; }
+# A WLAN on a unit with no way to the network is a trap: clients join it, often as the strongest
+# signal, and stay without a network. So the WLANs go, and the file keeps the daemon from
+# starting them again until it is gone (airportIsolated in cmd/uow).
+ISO=$M/isolated
+isolate() {
+	[ -f $ISO ] || { : > $ISO; say "$1: WLANs off the air"; led 1; }
+	vaps_stop 1; vaps5_stop
+}
+online() { [ -f $ISO ] && { rm -f $ISO; say "the network is back: WLANs allowed again"; led 2; }; }
 # The uow daemon (unifi-openwrt, -ap-platform airport) runs on the base station itself.
 # The binary is too big for /mnt/Flash, so it lives xz-compressed in the erased tail of the
 # reserve firmware bank (flash1, see uow.meta) and is unpacked into the RAM disk at boot.
@@ -188,10 +199,11 @@ join() {
 		upc=$(upch)
 	else
 		keybad && say "uplink: wrong key in $wf" || say "uplink did not associate in 90 s with $wf"
-		led 1
 		wfailed
+		isolate "no uplink"
 	fi
 }
+mesh() { wquick=; join; meshing=1; bad=0; tick=0; slow=0; [ -n "$wquick" ] && bad=60; }
 
 say "up.sh start"
 # Safety: in router mode the base station runs a DHCP server (10.0.1.x) on the LAN bridge.
@@ -200,7 +212,10 @@ if [ -n "$(pids /usr/sbin/dhcpd)" ]; then say "dhcpd running (router mode): upli
 cp $D/wpa_supplicant $M/wpa_supplicant; chmod 755 $M/wpa_supplicant
 uow_unpack && HAVE_UOW=1 || HAVE_UOW=0
 
-lost=20; meshing=0; bad=0; upc=; nolink=1; tick=0; dead=0; slow=0
+# gwseen: the gateway has answered a ping since the script started. mute: looks in a row it has
+# not, over the wireless uplink. mwait: how many of them make the uplink start over.
+lost=20; meshing=0; bad=0; upc=; nolink=1; tick=0; dead=0; slow=0; gwseen=0; mute=0; mwait=3
+rm -f $ISO
 while :; do
 	if wan; then
 		lost=0
@@ -220,11 +235,11 @@ while :; do
 			elif [ $slow -ge 300 ]; then
 				slow=0; probe 1 && ok=1
 			fi
-			[ $ok = 1 ] && { leave "cable on the WAN port reaches the gateway"; meshing=0; dead=0; led 2; }
+			[ $ok = 1 ] && { leave "cable on the WAN port reaches the gateway"; online; meshing=0; dead=0; led 2; }
 		else
 			# on the wire: a gateway that misses three looks in a row brings the wireless uplink
 			# back (five looks took 86 s when measured: a pass of this loop is not 5 s long)
-			if gwping; then dead=0; else dead=$((dead + 5)); fi
+			if gwping; then dead=0; gwseen=1; online; else dead=$((dead + 5)); fi
 			[ $dead -ge 15 ] && { say "cable on the WAN port, gateway silent for 3 looks"; lost=20; dead=0; }
 		fi
 		nolink=0
@@ -233,7 +248,7 @@ while :; do
 		lost=$((lost + 5))
 	fi
 	if [ $meshing = 0 ] && [ $lost -ge 20 ]; then
-		wquick=; join; meshing=1; bad=0; tick=0; slow=0; [ -n "$wquick" ] && bad=60
+		mesh
 	fi
 	if [ $meshing = 1 ]; then
 		if alive && assoc && ! keybad; then
@@ -241,10 +256,29 @@ while :; do
 			inbr || { brconfig $BR add $IF up && say "uplink put back in $BR"; }
 			# the parent changed channel: the 5 GHz WLANs start again on it
 			c=$(upch); [ -n "$upc" ] && [ -n "$c" ] && [ "$c" != "$upc" ] && { say "uplink moved to channel $c"; vaps5_stop; upc=$c; }
+			# "associated" does not mean that data passes. Seen: both sides kept the association,
+			# broadcasts still came in, nothing sent got out, for 16 hours; a new join cured it.
+			# So the gateway is asked. One that never answered a ping cannot be: there the association
+			# is all there is to go by. A gateway that is itself down looks the same from here,
+			# so each new start that does not help doubles the wait, up to 24 looks.
+			if gwping; then
+				gwseen=1; mute=0; mwait=3; online
+			elif [ $gwseen = 0 ]; then
+				online
+			else
+				mute=$((mute + 1))
+				[ -f $ISO ] && isolate   # a WLAN the daemon was starting at that moment
+				if [ $mute -ge $mwait ]; then
+					isolate "uplink associated, gateway silent for $mute looks"
+					leave "gateway silent"
+					mute=0; mwait=$((mwait * 2)); [ $mwait -gt 24 ] && mwait=24
+					mesh
+				fi
+			fi
 		else
 			bad=$((bad + 5))
 		fi
-		if [ $bad -ge 60 ]; then keybad && { say "uplink: wrong key in $wf"; wfailed; }; leave "not associated for 60 s"; meshing=0; lost=20; bad=0; led 1; fi
+		if [ $bad -ge 60 ]; then keybad && { say "uplink: wrong key in $wf"; wfailed; }; leave "not associated for 60 s"; isolate "no uplink"; meshing=0; lost=20; bad=0; fi
 	fi
 	[ $HAVE_UOW = 1 ] && uow_keep
 	sleep 5
